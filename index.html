@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>方格巡检路径规划</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+    background: #f5f7fa; color: #222;
+    display: flex; flex-direction: column; align-items: center; padding: 20px;
+  }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .wrap { display: flex; gap: 20px; flex-wrap: wrap; justify-content: center; }
+  canvas { background: #fff; border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.08); cursor: pointer; }
+  .panel {
+    width: 260px; background: #fff; border-radius: 8px; padding: 16px;
+    box-shadow: 0 2px 12px rgba(0,0,0,.08); display: flex; flex-direction: column; gap: 10px;
+  }
+  .panel h2 { font-size: 14px; margin: 0 0 4px; color: #555; }
+  button {
+    padding: 8px 12px; border: none; border-radius: 6px; background: #3b82f6;
+    color: #fff; font-size: 14px; cursor: pointer;
+  }
+  button:hover { background: #2563eb; }
+  button.secondary { background: #e5e7eb; color: #333; }
+  button.secondary:hover { background: #d1d5db; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; }
+  .row button { flex: 1; }
+  label { font-size: 13px; color: #555; display: flex; align-items: center; gap: 6px; }
+  .status { font-size: 13px; color: #666; line-height: 1.6; }
+  .status b { color: #111; }
+  .hint { font-size: 12px; color: #888; line-height: 1.6; }
+  .legend { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #666; }
+  .legend span::before {
+    content: ""; display: inline-block; width: 12px; height: 12px;
+    border-radius: 3px; margin-right: 6px; vertical-align: -2px;
+  }
+  .lg-start::before { background: #22c55e; }
+  .lg-goal::before { background: #ef4444; }
+  .lg-obstacle::before { background: #334155; }
+  .lg-path::before { background: #f59e0b; }
+  .lg-visited::before { background: #bfdbfe; }
+</style>
+</head>
+<body>
+<h1>方格巡检路径规划（A* 避障）</h1>
+<div class="wrap">
+  <canvas id="cv" width="520" height="520"></canvas>
+  <div class="panel">
+    <h2>编辑模式</h2>
+    <div class="row">
+      <button id="modeObstacle" class="secondary">画障碍</button>
+      <button id="modeStart" class="secondary">设起点</button>
+      <button id="modeGoal" class="secondary">设终点</button>
+    </div>
+    <div class="row">
+      <button id="btnRandom" class="secondary">随机地图</button>
+      <button id="btnClear" class="secondary">清空</button>
+    </div>
+    <h2>路径规划</h2>
+    <button id="btnPlan">计算路径</button>
+    <label><input type="checkbox" id="chkDiagonal"> 允许斜向移动（8 邻域）</label>
+    <h2>动画</h2>
+    <div class="row">
+      <button id="btnPlay">开始行走</button>
+      <button id="btnPause" class="secondary">暂停</button>
+      <button id="btnReset" class="secondary">重置</button>
+    </div>
+    <label>速度
+      <input type="range" id="speed" min="1" max="20" value="8" style="flex:1">
+    </label>
+    <h2>状态</h2>
+    <div class="status" id="status">点击画布编辑地图，然后计算路径。</div>
+    <div class="legend">
+      <span class="lg-start">起点</span>
+      <span class="lg-goal">终点</span>
+      <span class="lg-obstacle">障碍</span>
+      <span class="lg-path">路径</span>
+      <span class="lg-visited">搜索访问</span>
+    </div>
+    <div class="hint">提示：行走过程中点击画布可临时加障碍，系统会自动重规划。</div>
+  </div>
+</div>
+
+<script>
+const COLS = 13, ROWS = 13, CELL = 40;
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+// 0=可通行 1=障碍
+let grid = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+let start = [0, 0];
+let goal = [ROWS - 1, COLS - 1];
+let path = [];
+let visited = [];
+let walking = false;
+let walkIndex = 0;
+let timer = null;
+let mode = 'obstacle'; // obstacle | start | goal
+let currentPos = null;
+
+function cellKey(r, c) { return r * COLS + c; }
+
+// ---------- 绘图 ----------
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * CELL, y = r * CELL;
+      ctx.fillStyle = grid[r][c] === 1 ? '#334155' : '#f8fafc';
+      ctx.fillRect(x, y, CELL, CELL);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.strokeRect(x + 0.5, y + 0.5, CELL - 1, CELL - 1);
+    }
+  }
+
+  // 搜索访问节点
+  ctx.fillStyle = 'rgba(191, 219, 254, 0.7)';
+  for (const [r, c] of visited) {
+    ctx.fillRect(c * CELL + 4, r * CELL + 4, CELL - 8, CELL - 8);
+  }
+
+  // 路径
+  if (path.length) {
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    path.forEach(([r, c], i) => {
+      const x = c * CELL + CELL / 2, y = r * CELL + CELL / 2;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  // 起点 / 终点
+  drawMarker(start, '#22c55e', '起');
+  drawMarker(goal, '#ef4444', '终');
+
+  // 当前行走位置
+  if (currentPos) {
+    const [r, c] = currentPos;
+    ctx.fillStyle = '#8b5cf6';
+    ctx.beginPath();
+    ctx.arc(c * CELL + CELL / 2, r * CELL + CELL / 2, CELL * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawMarker(pos, color, text) {
+  const [r, c] = pos;
+  const x = c * CELL, y = r * CELL;
+  ctx.fillStyle = color;
+  ctx.fillRect(x + 3, y + 3, CELL - 6, CELL - 6);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 16px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + CELL / 2, y + CELL / 2);
+}
+
+// ---------- A* ----------
+function astar(allowDiagonal) {
+  const dirs = allowDiagonal
+    ? [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]
+    : [[1,0],[-1,0],[0,1],[0,-1]];
+
+  const h = (r, c) => {
+    const dx = Math.abs(r - goal[0]), dy = Math.abs(c - goal[1]);
+    return allowDiagonal ? Math.hypot(dx, dy) : dx + dy;
+  };
+
+  const open = new Map();
+  const gScore = new Map();
+  const cameFrom = new Map();
+  const closed = new Set();
+  const visitedList = [];
+
+  const sk = cellKey(...start);
+  gScore.set(sk, 0);
+  open.set(sk, { r: start[0], c: start[1], f: h(...start) });
+
+  while (open.size) {
+    let curKey = null, cur = null;
+    for (const [k, v] of open) {
+      if (!cur || v.f < cur.f) { cur = v; curKey = k; }
+    }
+    open.delete(curKey);
+    if (cur.r === goal[0] && cur.c === goal[1]) {
+      const p = [];
+      let k = curKey;
+      while (k !== undefined) {
+        p.push([Math.floor(k / COLS), k % COLS]);
+        k = cameFrom.get(k);
+      }
+      return { path: p.reverse(), visited: visitedList };
+    }
+    if (closed.has(curKey)) continue;
+    closed.add(curKey);
+    visitedList.push([cur.r, cur.c]);
+
+    for (const [dr, dc] of dirs) {
+      const nr = cur.r + dr, nc = cur.c + dc;
+      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+      if (grid[nr][nc] === 1) continue;
+      // 禁止斜向穿角
+      if (dr && dc && (grid[cur.r][nc] === 1 || grid[nr][cur.c] === 1)) continue;
+      const nk = cellKey(nr, nc);
+      if (closed.has(nk)) continue;
+      const cost = dr && dc ? Math.SQRT2 : 1;
+      const tentative = gScore.get(curKey) + cost;
+      if (tentative < (gScore.get(nk) ?? Infinity)) {
+        cameFrom.set(nk, curKey);
+        gScore.set(nk, tentative);
+        open.set(nk, { r: nr, c: nc, f: tentative + h(nr, nc) });
+      }
+    }
+  }
+  return { path: null, visited: visitedList };
+}
+
+function planPath() {
+  const allowDiagonal = document.getElementById('chkDiagonal').checked;
+  const res = astar(allowDiagonal);
+  visited = res.visited;
+  path = res.path || [];
+  walkIndex = 0;
+  currentPos = null;
+  draw();
+
+  if (!path.length) {
+    statusEl.innerHTML = '<b>不可达</b>：终点被障碍完全包围或无法到达。';
+  } else {
+    statusEl.innerHTML = `<b>可达</b>：路径 ${path.length} 步，搜索访问 ${visited.length} 个节点。`;
+  }
+}
+
+// ---------- 动画 ----------
+function startWalk() {
+  if (!path.length) { planPath(); }
+  if (!path.length) return;
+  walking = true;
+  walkIndex = 0;
+  currentPos = path[0];
+  draw();
+  tick();
+}
+
+function tick() {
+  if (!walking) return;
+  const speed = 21 - parseInt(document.getElementById('speed').value, 10);
+  timer = setTimeout(() => {
+    if (!walking) return;
+    walkIndex++;
+    if (walkIndex >= path.length) {
+      currentPos = path[path.length - 1];
+      walking = false;
+      draw();
+      statusEl.innerHTML = `<b>已到达终点</b>：共 ${path.length} 步。`;
+      return;
+    }
+    currentPos = path[walkIndex];
+    draw();
+    tick();
+  }, speed * 40);
+}
+
+function pauseWalk() {
+  walking = false;
+  clearTimeout(timer);
+}
+
+function resetWalk() {
+  walking = false;
+  clearTimeout(timer);
+  walkIndex = 0;
+  currentPos = null;
+  draw();
+}
+
+// ---------- 交互 ----------
+canvas.addEventListener('click', e => {
+  const rect = canvas.getBoundingClientRect();
+  const c = Math.floor((e.clientX - rect.left) / CELL);
+  const r = Math.floor((e.clientY - rect.top) / CELL);
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return;
+
+  if (mode === 'start') {
+    if (grid[r][c] === 1) return;
+    start = [r, c];
+  } else if (mode === 'goal') {
+    if (grid[r][c] === 1) return;
+    goal = [r, c];
+  } else {
+    // 障碍模式：切换障碍
+    if ((r === start[0] && c === start[1]) || (r === goal[0] && c === goal[1])) return;
+    grid[r][c] = grid[r][c] === 1 ? 0 : 1;
+    // 行走中加障碍 → 自动重规划
+    if (walking && grid[r][c] === 1) {
+      const remaining = path.slice(walkIndex);
+      const blocked = remaining.some(([pr, pc]) => pr === r && pc === c);
+      if (blocked && currentPos) {
+        start = [currentPos[0], currentPos[1]];
+        const res = astar(document.getElementById('chkDiagonal').checked);
+        visited = res.visited;
+        path = res.path || [];
+        walkIndex = 0;
+        if (path.length) {
+          currentPos = path[0];
+          statusEl.innerHTML = '<b>障碍变化</b>：已重新规划路径。';
+          draw();
+        } else {
+          walking = false;
+          statusEl.innerHTML = '<b>不可达</b>：重规划失败，目标被阻断。';
+          draw();
+        }
+        return;
+      }
+    }
+  }
+  draw();
+});
+
+document.getElementById('modeObstacle').onclick = () => setMode('obstacle');
+document.getElementById('modeStart').onclick = () => setMode('start');
+document.getElementById('modeGoal').onclick = () => setMode('goal');
+
+function setMode(m) {
+  mode = m;
+  ['modeObstacle', 'modeStart', 'modeGoal'].forEach(id => {
+    document.getElementById(id).classList.add('secondary');
+  });
+  const map = { obstacle: 'modeObstacle', start: 'modeStart', goal: 'modeGoal' };
+  document.getElementById(map[m]).classList.remove('secondary');
+}
+
+document.getElementById('btnPlan').onclick = () => { pauseWalk(); planPath(); };
+document.getElementById('btnPlay').onclick = () => { pauseWalk(); startWalk(); };
+document.getElementById('btnPause').onclick = pauseWalk;
+document.getElementById('btnReset').onclick = resetWalk;
+document.getElementById('btnClear').onclick = () => {
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+  path = []; visited = []; currentPos = null;
+  pauseWalk();
+  draw();
+  statusEl.textContent = '已清空地图。';
+};
+
+document.getElementById('btnRandom').onclick = () => {
+  grid = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (Math.random() < 0.22) grid[r][c] = 1;
+    }
+  }
+  grid[start[0]][start[1]] = 0;
+  grid[goal[0]][goal[1]] = 0;
+  path = []; visited = []; currentPos = null;
+  pauseWalk();
+  draw();
+  statusEl.textContent = '已生成随机地图。';
+};
+
+// 初始化一次
+setMode('obstacle');
+draw();
+</script>
+</body>
+</html>
